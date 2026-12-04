@@ -11,8 +11,50 @@ const MOTOR_WHIRL_CSV_COLUMNS = (
     "esc_throttle",
     "ctrl_saturated",
 )
-const WHIRL_CSV_COLUMNS = (
+const SERVO_WHIRL_CSV_COLUMNS = (
     MOTOR_WHIRL_CSV_COLUMNS...,
+    "servo1_angle_deg",
+    "servo2_angle_deg",
+    "servo_target_deg",
+    "servo_temperature_c",
+    "servo_voltage_v",
+    "servo_state",
+)
+const WIND_MOTOR_WHIRL_CSV_COLUMNS = (
+    "time_s",
+    "sample_index",
+    "pitch_deg",
+    "yaw_deg",
+    "wind_speed_mps",
+    "rpm",
+    "rpm_target",
+    "esc_throttle",
+    "ctrl_saturated",
+)
+const WIND_SERVO_WHIRL_CSV_COLUMNS = (
+    WIND_MOTOR_WHIRL_CSV_COLUMNS...,
+    "servo1_angle_deg",
+    "servo2_angle_deg",
+    "servo_target_deg",
+    "servo_temperature_c",
+    "servo_voltage_v",
+    "servo_state",
+)
+const DIAGNOSTIC_WIND_MOTOR_WHIRL_CSV_COLUMNS = (
+    "time_s",
+    "sample_index",
+    "pitch_deg",
+    "yaw_deg",
+    "adc0_voltage",
+    "wind_valid",
+    "wind_speed_mps",
+    "rpm",
+    "rpm_target",
+    "esc_throttle",
+    "ctrl_saturated",
+)
+const WHIRL_CSV_COLUMNS = (
+    DIAGNOSTIC_WIND_MOTOR_WHIRL_CSV_COLUMNS...,
     "servo1_angle_deg",
     "servo2_angle_deg",
     "servo_target_deg",
@@ -28,10 +70,11 @@ const OFFLINE_INTERACTIVE_FIGURE_SIZE = (1280, 800)
 const OFFLINE_EXPORT_FIGURE_SIZE = (1540, 1080)
 const SUPPORTED_OUTPUT_EXTENSIONS = (".png", ".pdf", ".svg")
 const OFFLINE_PLOTS = (:angles, :rpm, :pitch_yaw, :esc)
+const ALL_OFFLINE_PLOTS = (:angles, :adc0, :wind, :rpm, :pitch_yaw, :esc)
 const OFFLINE_PLOT_USAGE = """Usage: julia --project=. src/plot.jl CAPTURE.csv [OUTPUT] [OPTIONS]
 
 Options:
-  --plot NAME[,NAME...]  Plot angles, rpm, pitch-yaw, or esc; may be repeated
+  --plot NAME[,NAME...]  Plot angles, adc0, wind, rpm, pitch-yaw, or esc; may be repeated
   --start SECONDS        Include samples at or after this capture time
   --end SECONDS          Include samples at or before this capture time
   --output PATH          Save to PNG, PDF, or SVG instead of opening a window
@@ -53,6 +96,9 @@ function read_whirl_csv(path::AbstractString)
     indices = UInt64[]
     pitch = Float64[]
     yaw = Float64[]
+    adc0_voltage = Float64[]
+    wind_valid = BitVector()
+    wind_speed = Float64[]
     rpm = Float64[]
     rpm_target = Float64[]
     esc_throttle = Float64[]
@@ -63,16 +109,43 @@ function read_whirl_csv(path::AbstractString)
     servo_temperature = Float64[]
     servo_voltage = Float64[]
     servo_state = UInt32[]
+    adc0_available = false
     open(csv_path, "r") do io
         eof(io) && throw(ArgumentError("CSV file is empty: $csv_path"))
         columns = Tuple(strip.(split(readline(io), ',')))
-        columns in (LEGACY_WHIRL_CSV_COLUMNS, MOTOR_WHIRL_CSV_COLUMNS, WHIRL_CSV_COLUMNS) || throw(
+        columns in (
+            LEGACY_WHIRL_CSV_COLUMNS,
+            MOTOR_WHIRL_CSV_COLUMNS,
+            SERVO_WHIRL_CSV_COLUMNS,
+            WIND_MOTOR_WHIRL_CSV_COLUMNS,
+            WIND_SERVO_WHIRL_CSV_COLUMNS,
+            DIAGNOSTIC_WIND_MOTOR_WHIRL_CSV_COLUMNS,
+            WHIRL_CSV_COLUMNS,
+        ) || throw(
             ArgumentError(
-                "expected legacy, motor-control, or servo whirl CSV columns; received $(join(columns, ','))",
+                "expected a supported legacy or current whirl CSV header; received $(join(columns, ','))",
             ),
         )
         has_motor_control = columns != LEGACY_WHIRL_CSV_COLUMNS
-        has_servo = columns == WHIRL_CSV_COLUMNS
+        has_diagnostics = columns in (
+            DIAGNOSTIC_WIND_MOTOR_WHIRL_CSV_COLUMNS,
+            WHIRL_CSV_COLUMNS,
+        )
+        adc0_available = has_diagnostics
+        has_wind = columns in (
+            WIND_MOTOR_WHIRL_CSV_COLUMNS,
+            WIND_SERVO_WHIRL_CSV_COLUMNS,
+            DIAGNOSTIC_WIND_MOTOR_WHIRL_CSV_COLUMNS,
+            WHIRL_CSV_COLUMNS,
+        )
+        has_servo = columns in (
+            SERVO_WHIRL_CSV_COLUMNS,
+            WIND_SERVO_WHIRL_CSV_COLUMNS,
+            WHIRL_CSV_COLUMNS,
+        )
+        wind_index = has_diagnostics ? 7 : 5
+        rpm_index = has_diagnostics ? 8 : has_wind ? 6 : 5
+        servo_index = rpm_index + 4
         for (offset, line) in enumerate(eachline(io))
             line_number = offset + 1
             isempty(strip(line)) && continue
@@ -86,31 +159,42 @@ function read_whirl_csv(path::AbstractString)
             sample_index = _parse_csv_value(UInt64, fields[2], line_number, "sample_index")
             pitch_value = _parse_csv_value(Float64, fields[3], line_number, "pitch_deg")
             yaw_value = _parse_csv_value(Float64, fields[4], line_number, "yaw_deg")
-            rpm_value = _parse_csv_value(Float64, fields[5], line_number, "rpm")
+            adc0_value = has_diagnostics ?
+                _parse_csv_value(Float64, fields[5], line_number, "adc0_voltage") : 0.0
+            valid_value = has_diagnostics ?
+                _parse_csv_value(UInt8, fields[6], line_number, "wind_valid") : UInt8(0)
+            valid_value in (UInt8(0), UInt8(1)) || throw(
+                ArgumentError("wind_valid must be 0 or 1 on CSV row $line_number"),
+            )
+            wind_value = has_wind ?
+                _parse_csv_value(Float64, fields[wind_index], line_number, "wind_speed_mps") : 0.0
+            rpm_value = _parse_csv_value(Float64, fields[rpm_index], line_number, "rpm")
             target_value = has_motor_control ?
-                _parse_csv_value(Float64, fields[6], line_number, "rpm_target") : 0.0
+                _parse_csv_value(Float64, fields[rpm_index + 1], line_number, "rpm_target") : 0.0
             throttle_value = has_motor_control ?
-                _parse_csv_value(Float64, fields[7], line_number, "esc_throttle") : 0.0
+                _parse_csv_value(Float64, fields[rpm_index + 2], line_number, "esc_throttle") : 0.0
             saturated_value = has_motor_control ?
-                _parse_csv_value(Float64, fields[8], line_number, "ctrl_saturated") : 0.0
+                _parse_csv_value(Float64, fields[rpm_index + 3], line_number, "ctrl_saturated") : 0.0
             servo1_value = has_servo ?
-                _parse_csv_value(Float64, fields[9], line_number, "servo1_angle_deg") : 0.0
+                _parse_csv_value(Float64, fields[servo_index], line_number, "servo1_angle_deg") : 0.0
             servo2_value = has_servo ?
-                _parse_csv_value(Float64, fields[10], line_number, "servo2_angle_deg") : 0.0
+                _parse_csv_value(Float64, fields[servo_index + 1], line_number, "servo2_angle_deg") : 0.0
             servo_target_value = has_servo ?
-                _parse_csv_value(Float64, fields[11], line_number, "servo_target_deg") : 0.0
+                _parse_csv_value(Float64, fields[servo_index + 2], line_number, "servo_target_deg") : 0.0
             servo_temperature_value = has_servo ?
-                _parse_csv_value(Float64, fields[12], line_number, "servo_temperature_c") : 0.0
+                _parse_csv_value(Float64, fields[servo_index + 3], line_number, "servo_temperature_c") : 0.0
             servo_voltage_value = has_servo ?
-                _parse_csv_value(Float64, fields[13], line_number, "servo_voltage_v") : 0.0
+                _parse_csv_value(Float64, fields[servo_index + 4], line_number, "servo_voltage_v") : 0.0
             servo_state_value = has_servo ?
-                _parse_csv_value(UInt32, fields[14], line_number, "servo_state") : UInt32(0)
+                _parse_csv_value(UInt32, fields[servo_index + 5], line_number, "servo_state") : UInt32(0)
             all(
                 isfinite,
                 (
                     time,
                     pitch_value,
                     yaw_value,
+                    adc0_value,
+                    wind_value,
                     rpm_value,
                     target_value,
                     throttle_value,
@@ -127,6 +211,9 @@ function read_whirl_csv(path::AbstractString)
             push!(indices, sample_index)
             push!(pitch, pitch_value)
             push!(yaw, yaw_value)
+            push!(adc0_voltage, adc0_value)
+            push!(wind_valid, valid_value == UInt8(1))
+            push!(wind_speed, wind_value)
             push!(rpm, rpm_value)
             push!(rpm_target, target_value)
             push!(esc_throttle, throttle_value)
@@ -147,6 +234,10 @@ function read_whirl_csv(path::AbstractString)
         sample_index = indices,
         pitch_deg = pitch,
         yaw_deg = yaw,
+        adc0_available = adc0_available,
+        adc0_voltage = adc0_voltage,
+        wind_valid = wind_valid,
+        wind_speed_mps = wind_speed,
         rpm = rpm,
         rpm_target = rpm_target,
         esc_throttle = esc_throttle,
@@ -187,13 +278,15 @@ end
 function _plot_name(name)
     text = lowercase(replace(strip(String(name)), '_' => '-', '–' => '-'))
     text in ("angle", "angles", "encoder") && return :angles
+    text in ("adc0", "adc", "voltage", "adc0-voltage", "raw-adc0") && return :adc0
+    text in ("wind", "wind-speed", "airspeed") && return :wind
     text in ("rpm", "speed", "rotor-speed") && return :rpm
     text in ("pitch-yaw", "pitchyaw", "orbit") && return :pitch_yaw
     text in ("esc", "throttle", "esc-command") && return :esc
     text == "all" && return :all
     throw(
         ArgumentError(
-            "unknown plot '$name'; expected angles, rpm, pitch-yaw, esc, or all",
+            "unknown plot '$name'; expected angles, adc0, wind, rpm, pitch-yaw, esc, or all",
         ),
     )
 end
@@ -202,8 +295,8 @@ function _normalise_plots(plots)
     requested = plots isa Union{AbstractString, Symbol} ? (plots,) : plots
     names = unique(_plot_name(name) for name in requested)
     isempty(names) && throw(ArgumentError("at least one plot must be selected"))
-    :all in names && return OFFLINE_PLOTS
-    return Tuple(name for name in OFFLINE_PLOTS if name in names)
+    :all in names && return ALL_OFFLINE_PLOTS
+    return Tuple(name for name in ALL_OFFLINE_PLOTS if name in names)
 end
 
 function _panel_cell(layout, index, count)
@@ -213,12 +306,18 @@ function _panel_cell(layout, index, count)
         return layout[1, index]
     elseif count == 3
         return index <= 2 ? layout[1, index] : layout[2, 1:2]
+    elseif count == 6
+        return layout[cld(index, 2), isodd(index) ? 1 : 2]
     elseif index == 1
         return layout[1, 1:2]
     elseif index == 2
         return layout[2, 1]
     elseif index == 3
         return layout[2, 2]
+    elseif count == 5 && index == 4
+        return layout[3, 1]
+    elseif count == 5
+        return layout[3, 2]
     end
     return layout[3, 1:2]
 end
@@ -259,7 +358,8 @@ end
 
 """Plot selected signals from a whirl GUI CSV capture.
 
-Use `plots` to select any of `:angles`, `:rpm`, `:pitch_yaw`, and `:esc`.
+Use `plots` to select any of `:angles`, `:adc0`, `:wind`, `:rpm`, `:pitch_yaw`,
+and `:esc`.
 `start_time` and `end_time` bound the plotted capture time in seconds,
 inclusively. Set `output` to a `.png`, `.pdf`, or `.svg` path to save.
 """
@@ -278,6 +378,8 @@ function plot_whirl_csv(
     time_values = @view data.time_s[interval]
     pitch_values = @view data.pitch_deg[interval]
     yaw_values = @view data.yaw_deg[interval]
+    adc0_values = @view data.adc0_voltage[interval]
+    wind_values = @view data.wind_speed_mps[interval]
     rpm_values = @view data.rpm[interval]
     target_values = @view data.rpm_target[interval]
 
@@ -333,6 +435,67 @@ function plot_whirl_csv(
             )
             axislegend(axis; position = :lb, framevisible = false, orientation = :horizontal)
             ylims!(axis, _offline_angle_plot_limits(pitch_values, yaw_values)...)
+            push!(time_axes, axis)
+        elseif name == :adc0
+            data.adc0_available || throw(
+                ArgumentError(
+                    "adc0_voltage was not recorded in this capture; choose a newer diagnostic CSV",
+                ),
+            )
+            axis = Axis(
+                cell;
+                title = "Raw ADC0 differential voltage",
+                xlabel = "Time [s]",
+                ylabel = "Voltage [V]",
+                xgridcolor = RGBf(0.87, 0.89, 0.93),
+                ygridcolor = RGBf(0.87, 0.89, 0.93),
+            )
+            lines!(
+                axis,
+                data.time_s[selection],
+                data.adc0_voltage[selection];
+                color = RGBf(0.1, 0.42, 0.9),
+                linewidth = 1.2,
+                label = "Raw ADC0",
+            )
+            invalid_selection = selection[.!data.wind_valid[selection]]
+            if !isempty(invalid_selection)
+                scatter!(
+                    axis,
+                    data.time_s[invalid_selection],
+                    data.adc0_voltage[invalid_selection];
+                    color = RGBf(0.86, 0.23, 0.28),
+                    markersize = 3,
+                    label = "Rejected",
+                )
+            end
+            hlines!(
+                axis,
+                [0.0, 5.0];
+                color = RGBf(0.35, 0.42, 0.52),
+                linewidth = 1.3,
+                linestyle = :dash,
+            )
+            axislegend(axis; position = :lb, framevisible = false, orientation = :horizontal)
+            ylims!(axis, _expanded_limits(adc0_values; minimum_margin = 0.25)...)
+            push!(time_axes, axis)
+        elseif name == :wind
+            axis = Axis(
+                cell;
+                title = "Wind speed",
+                xlabel = "Time [s]",
+                ylabel = "Speed [m/s]",
+                xgridcolor = RGBf(0.87, 0.89, 0.93),
+                ygridcolor = RGBf(0.87, 0.89, 0.93),
+            )
+            lines!(
+                axis,
+                data.time_s[selection],
+                data.wind_speed_mps[selection];
+                color = RGBf(0.05, 0.48, 0.72),
+                linewidth = 2.2,
+            )
+            ylims!(axis, _expanded_limits(wind_values; minimum_margin = 0.1)...)
             push!(time_axes, axis)
         elseif name == :rpm
             axis = Axis(

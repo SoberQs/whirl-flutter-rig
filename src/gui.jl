@@ -16,6 +16,7 @@ const DEFAULT_HOST = "192.168.1.238"
 const WHIRL_SOURCES = (
     :pitch,
     :yaw,
+    :adc0,
     :rpm,
     :rpm_target_used,
     :ctrl_saturated,
@@ -23,12 +24,25 @@ const WHIRL_SOURCES = (
 )
 const DEFAULT_SAMPLE_RATE = 2_000.0
 const MAX_PLOT_POINTS = 2_000
+# Keep the live display at 40 Hz.  This is safe because plot/status updates
+# below suppress unchanged Observable and axis-limit notifications instead of
+# forcing a full GLMakie redraw for every field on every tick.
 const PLOT_REFRESH_SECONDS = 0.025
+const GUI_RENDER_FRAMERATE = 60.0
+const SUMMARY_REFRESH_SECONDS = 0.1
 const CAPTURE_FLUSH_SECONDS = 1.0
-const CAPTURE_DIRECTORY = normpath(joinpath(@__DIR__, "..", "captures"))
+const CAPTURE_DIRECTORY = "/Users/yidongqiu/Desktop/code/julia/whirl-flutter-rig/captures"
 const MOTOR_CAPTURE_HEADER =
     "time_s,sample_index,pitch_deg,yaw_deg,rpm,rpm_target,esc_throttle,ctrl_saturated"
-const CAPTURE_HEADER = MOTOR_CAPTURE_HEADER *
+const SERVO_CAPTURE_HEADER = MOTOR_CAPTURE_HEADER *
+    ",servo1_angle_deg,servo2_angle_deg,servo_target_deg,servo_temperature_c,servo_voltage_v,servo_state"
+const WIND_MOTOR_CAPTURE_HEADER =
+    "time_s,sample_index,pitch_deg,yaw_deg,wind_speed_mps,rpm,rpm_target,esc_throttle,ctrl_saturated"
+const WIND_SERVO_CAPTURE_HEADER = WIND_MOTOR_CAPTURE_HEADER *
+    ",servo1_angle_deg,servo2_angle_deg,servo_target_deg,servo_temperature_c,servo_voltage_v,servo_state"
+const DIAGNOSTIC_WIND_MOTOR_CAPTURE_HEADER =
+    "time_s,sample_index,pitch_deg,yaw_deg,adc0_voltage,wind_valid,wind_speed_mps,rpm,rpm_target,esc_throttle,ctrl_saturated"
+const CAPTURE_HEADER = DIAGNOSTIC_WIND_MOTOR_CAPTURE_HEADER *
     ",servo1_angle_deg,servo2_angle_deg,servo_target_deg,servo_temperature_c,servo_voltage_v,servo_state"
 const STREAM_TIMEOUT_SECONDS = 5.0
 const MAX_STREAM_RESTARTS = 3
@@ -43,7 +57,7 @@ const FFT_MINIMUM_AMPLITUDE_DEGREES = 0.1
 const RPM_MARGIN = 1_000.0
 const MOTOR_COMMAND_INTERVAL_SECONDS = 0.05
 const SERVO_COMMAND_INTERVAL_SECONDS = 0.05
-const SERVO_STEP_DEGREES = 1.0f0
+const SERVO_STEP_DEGREES = 0.5f0
 const SERVO_MIN_OFFSET_DEGREES = -100.0f0
 const SERVO_MAX_OFFSET_DEGREES = 100.0f0
 const SERVO_STATE_1_ONLINE = UInt32(1 << 0)
@@ -54,6 +68,14 @@ const SERVO_STATE_ALIGNED = UInt32(1 << 4)
 const SERVO_STATE_PAIR_ONLINE = SERVO_STATE_1_ONLINE | SERVO_STATE_2_ONLINE
 const SERVO_STATE_PAIR_TORQUE_ENABLED =
     SERVO_STATE_1_TORQUE_ENABLED | SERVO_STATE_2_TORQUE_ENABLED
+const WIND_SENSOR_MIN_VOLTAGE = 0.0f0
+const WIND_SENSOR_MAX_VOLTAGE = 5.0f0
+const WIND_SENSOR_METRES_PER_SECOND_PER_VOLT = 3.0f0
+const WIND_MAX_SLEW_RATE_MPS2 = 5.0f0
+const WIND_SLEW_TOLERANCE_MPS = 0.05f0
+const WIND_DROPOUT_CONFIRM_SECONDS = 0.30f0
+const WIND_EWMA_TAU_SECONDS = 0.10f0
+const INCHES_TO_METRES = 0.0254
 
 mutable struct CaptureWriter
     partial_path::String
@@ -73,10 +95,113 @@ struct PlotSample
     time_s::Float64
     pitch_degrees::Float32
     yaw_degrees::Float32
+    adc0_voltage::Float32
+    wind_valid::Bool
+    wind_speed_mps::Float32
     rpm::Float32
     rpm_target::Float32
     ctrl_saturated::Float32
     esc_throttle::Float32
+end
+
+mutable struct WindSpeedEstimator
+    accepted_speed_mps::Float32
+    latest_speed_mps::Float32
+    suspect_elapsed_s::Float32
+    has_value::Bool
+end
+
+WindSpeedEstimator() = WindSpeedEstimator(0.0f0, 0.0f0, 0.0f0, false)
+
+function _set_if_changed!(observable::Observable, value)
+    observable[] == value || (observable[] = value)
+    return value
+end
+
+function _axis_dimension_limits(axis, dimension::Integer)
+    limits = axis.targetlimits[]
+    lower = Float64(limits.origin[dimension])
+    return lower, lower + Float64(limits.widths[dimension])
+end
+
+function _xlims_if_changed!(axis, lower::Real, upper::Real; atol::Real = 0.0)
+    current_lower, current_upper = _axis_dimension_limits(axis, 1)
+    if !isapprox(current_lower, lower; atol, rtol = 0) ||
+            !isapprox(current_upper, upper; atol, rtol = 0)
+        xlims!(axis, lower, upper)
+        return true
+    end
+    return false
+end
+
+function _ylims_if_changed!(axis, lower::Real, upper::Real; atol::Real = 0.0)
+    current_lower, current_upper = _axis_dimension_limits(axis, 2)
+    if !isapprox(current_lower, lower; atol, rtol = 0) ||
+            !isapprox(current_upper, upper; atol, rtol = 0)
+        ylims!(axis, lower, upper)
+        return true
+    end
+    return false
+end
+
+function _median!(values::Vector{Float32})
+    sort!(values)
+    middle = (length(values) + 1) >>> 1
+    isodd(length(values)) && return values[middle]
+    return (values[middle] + values[middle + 1]) / 2
+end
+
+function update_wind_speed!(estimator::WindSpeedEstimator, voltages, elapsed_s::Real)
+    dt = Float32(elapsed_s)
+    isfinite(dt) && dt > 0 || throw(ArgumentError("wind estimator elapsed time must be positive"))
+    valid_voltages = Float32[]
+    for voltage in voltages
+        value = Float32(voltage)
+        if isfinite(value) && WIND_SENSOR_MIN_VOLTAGE <= value <= WIND_SENSOR_MAX_VOLTAGE
+            push!(valid_voltages, value)
+        end
+    end
+    if isempty(valid_voltages)
+        estimator.suspect_elapsed_s = 0.0f0
+        return (; speed_mps = estimator.latest_speed_mps, valid = false)
+    end
+
+    packet_speed = WIND_SENSOR_METRES_PER_SECOND_PER_VOLT * _median!(valid_voltages)
+    if !estimator.has_value
+        estimator.accepted_speed_mps = packet_speed
+        estimator.latest_speed_mps = packet_speed
+        estimator.suspect_elapsed_s = 0.0f0
+        estimator.has_value = true
+        return (; speed_mps = estimator.latest_speed_mps, valid = true)
+    end
+
+    maximum_change = WIND_MAX_SLEW_RATE_MPS2 * dt
+    change = packet_speed - estimator.accepted_speed_mps
+    if abs(change) <= maximum_change + WIND_SLEW_TOLERANCE_MPS
+        estimator.accepted_speed_mps = packet_speed
+        estimator.suspect_elapsed_s = 0.0f0
+    else
+        estimator.suspect_elapsed_s += dt
+        # Half a packet is the natural timing tolerance here and avoids a
+        # floating-point accumulation delaying an exact 0.30 s confirmation.
+        if estimator.suspect_elapsed_s + dt / 2 < WIND_DROPOUT_CONFIRM_SECONDS
+            return (; speed_mps = estimator.latest_speed_mps, valid = false)
+        end
+        estimator.accepted_speed_mps += clamp(change, -maximum_change, maximum_change)
+    end
+
+    alpha = dt / (WIND_EWMA_TAU_SECONDS + dt)
+    estimator.latest_speed_mps +=
+        alpha * (estimator.accepted_speed_mps - estimator.latest_speed_mps)
+    return (; speed_mps = estimator.latest_speed_mps, valid = true)
+end
+
+function reset!(estimator::WindSpeedEstimator)
+    estimator.accepted_speed_mps = 0.0f0
+    estimator.latest_speed_mps = 0.0f0
+    estimator.suspect_elapsed_s = 0.0f0
+    estimator.has_value = false
+    return estimator
 end
 
 struct ServoCaptureSample
@@ -187,6 +312,7 @@ mutable struct WhirlApp
     capture_lock::ReentrantLock
     total_samples::UInt64
     latest_ctrl_saturated::Float32
+    wind_estimator::WindSpeedEstimator
     pitch_zero_degrees::Union{Nothing, Float32}
     yaw_zero_degrees::Union{Nothing, Float32}
     first_index::Union{Nothing, UInt64}
@@ -208,13 +334,19 @@ mutable struct WhirlApp
     status_text::Observable{String}
     stats_text::Observable{String}
     info_text::Observable{String}
+    wind_text::Observable{String}
     rpm_text::Observable{String}
+    pitch_text::Observable{String}
+    yaw_text::Observable{String}
+    offset_text::Observable{String}
+    advance_ratio_text::Observable{String}
     motor_text::Observable{String}
     target_range_text::Observable{String}
     manual_step_text::Observable{String}
     servo_text::Observable{String}
     manual_throttle::Float32
     target_rpm::Float32
+    propeller_diameter_inches::Union{Nothing, Float64}
     motor_mode::Symbol
     profile_set::MotorProfileSet
     motor_profile::MotorProfile
@@ -238,6 +370,7 @@ mutable struct WhirlApp
     last_servo_command_s::Float64
     lower_plot_mode::Symbol
     last_fft_update_s::Float64
+    last_summary_update_s::Float64
     fft_max_frequency_hz::Float64
     angle_axis::Any
     rpm_axis::Any
@@ -249,6 +382,7 @@ mutable struct WhirlApp
     fft_legend::Any
     save_path::Any
     target_rpm_box::Any
+    propeller_diameter_box::Any
     servo_target_box::Any
     profile_menu::Any
     figure::Any
@@ -275,6 +409,7 @@ function WhirlApp(host, demo, decimation, window_seconds; capture_directory = CA
         ReentrantLock(),
         UInt64(0),
         0.0f0,
+        WindSpeedEstimator(),
         nothing,
         nothing,
         nothing,
@@ -296,13 +431,19 @@ function WhirlApp(host, demo, decimation, window_seconds; capture_directory = CA
         Observable("Idle"),
         Observable("0 samples"),
         Observable(demo ? "Demo mode — click Start" : "Target: $host"),
+        Observable("— m/s"),
         Observable("— RPM"),
+        Observable("— °"),
+        Observable("— °"),
+        Observable("— °"),
+        Observable("—"),
         Observable("DISARMED · MANUAL · 0%"),
         Observable("RPM target: 0 / $(Int(motor_profile.target_min_rpm))–$(Int(motor_profile.target_max_rpm))"),
         Observable("↑/↓: one ESC step · Space: STOP"),
         Observable("SERVO PAIR OFFLINE · align before J/K · Space = release torque"),
         0.0f0,
         0.0f0,
+        nothing,
         :manual,
         profile_set,
         motor_profile,
@@ -326,7 +467,9 @@ function WhirlApp(host, demo, decimation, window_seconds; capture_directory = CA
         -Inf,
         :rpm,
         -Inf,
+        -Inf,
         FFT_MAX_FREQUENCY_HZ,
+        nothing,
         nothing,
         nothing,
         nothing,
@@ -483,29 +626,66 @@ function build_figure!(app::WhirlApp)
         tellwidth = true,
         width = 380,
         valign = :top,
-        rowgap = 4,
+        rowgap = 2,
     )
     figure[3:4, 2] = controls
-    speed_summary = GridLayout(; colgap = 8)
-    controls[1, 1] = speed_summary
+    live_summary = GridLayout(; colgap = 10, rowgap = 2)
+    controls[1, 1] = live_summary
+    metric_specs = (
+        ("WIND SPEED", app.wind_text, RGBf(0.05, 0.48, 0.72)),
+        ("ROTOR SPEED", app.rpm_text, RGBf(0.08, 0.52, 0.36)),
+        ("PITCH", app.pitch_text, RGBf(0.1, 0.42, 0.9)),
+        ("YAW", app.yaw_text, RGBf(0.92, 0.28, 0.32)),
+        ("TOTAL OFFSET", app.offset_text, RGBf(0.43, 0.25, 0.78)),
+        ("ADVANCE RATIO J", app.advance_ratio_text, RGBf(0.93, 0.45, 0.12)),
+    )
+    for (index, (title, value, color)) in enumerate(metric_specs)
+        row = 1 + (index - 1) ÷ 4
+        column = 1 + (index - 1) % 4
+        metric = GridLayout(; rowgap = 0)
+        live_summary[row, column] = metric
+        Label(
+            metric[1, 1],
+            title;
+            fontsize = 9,
+            font = :bold,
+            halign = :left,
+            tellwidth = false,
+            color = RGBf(0.32, 0.42, 0.58),
+        )
+        Label(
+            metric[2, 1],
+            value;
+            fontsize = 16,
+            font = :bold,
+            halign = :left,
+            tellwidth = false,
+            color,
+        )
+        rowsize!(metric, 1, Fixed(10))
+        rowsize!(metric, 2, Fixed(19))
+    end
+    diameter_metric = GridLayout(; rowgap = 0)
+    live_summary[2, 3:4] = diameter_metric
     Label(
-        speed_summary[1, 1],
-        "LIVE ROTOR SPEED";
-        fontsize = 12,
+        diameter_metric[1, 1],
+        "PROP DIAMETER [in]";
+        fontsize = 9,
         font = :bold,
         halign = :left,
         tellwidth = false,
         color = RGBf(0.32, 0.42, 0.58),
     )
-    Label(
-        speed_summary[1, 2],
-        app.rpm_text;
-        fontsize = 24,
-        font = :bold,
-        halign = :right,
+    propeller_diameter_box = Textbox(
+        diameter_metric[2, 1];
+        placeholder = "e.g. 8",
+        height = 21,
+        width = 172,
         tellwidth = false,
-        color = RGBf(0.08, 0.52, 0.36),
+        halign = :left,
     )
+    rowsize!(diameter_metric, 1, Fixed(10))
+    rowsize!(diameter_metric, 2, Fixed(19))
 
     motor_controls = GridLayout(; colgap = 8, rowgap = 2)
     controls[2, 1] = motor_controls
@@ -581,7 +761,7 @@ function build_figure!(app::WhirlApp)
     )
     Label(
         motor_controls[7, 1:2],
-        "Servo control · J/K = 1° trim · hard limit ±100°";
+        "Servo control · J/K = 0.5° trim · hard limit ±100°";
         halign = :left,
         tellwidth = false,
         width = 360,
@@ -730,6 +910,7 @@ function build_figure!(app::WhirlApp)
     app.fft_legend = fft_legend
     app.save_path = save_path
     app.target_rpm_box = target_rpm_box
+    app.propeller_diameter_box = propeller_diameter_box
     app.servo_target_box = servo_target_box
     app.profile_menu = profile_menu
     app.figure = figure
@@ -791,13 +972,17 @@ function build_figure!(app::WhirlApp)
         isnothing(text) || @async set_target_rpm!(app, text)
         return nothing
     end
+    on(propeller_diameter_box.stored_string) do text
+        isnothing(text) || set_propeller_diameter!(app, text)
+        return nothing
+    end
     on(fft_frequency_box.stored_string) do text
         isnothing(text) || set_fft_max_frequency!(app, text)
         return nothing
     end
     on(events(figure).keyboardbutton, priority = 10) do event
-        typing = target_rpm_box.focused[] || fft_frequency_box.focused[] ||
-            save_path.focused[] || servo_target_box.focused[]
+        typing = target_rpm_box.focused[] || propeller_diameter_box.focused[] ||
+            fft_frequency_box.focused[] || save_path.focused[] || servo_target_box.focused[]
         active = event.action == Keyboard.press || event.action == Keyboard.repeat
         if !typing && active && event.key in (Keyboard.up, Keyboard.down)
             direction = event.key == Keyboard.up ? 1 : -1
@@ -1067,7 +1252,7 @@ function _update_motor_text!(app::WhirlApp)
     end
     saturated = app.latest_ctrl_saturated != 0.0f0
     suffix = saturated && !app.tripped ? " · SATURATED / TARGET MAY BE UNREACHABLE" : ""
-    app.motor_text[] = "$safety · $mode · $command$suffix"
+    _set_if_changed!(app.motor_text, "$safety · $mode · $command$suffix")
     return nothing
 end
 
@@ -1075,22 +1260,27 @@ function _update_servo_text!(app::WhirlApp)
     if !app.servo_online
         first_state = app.servo_state & SERVO_STATE_1_ONLINE != 0 ? "online" : "offline"
         second_state = app.servo_state & SERVO_STATE_2_ONLINE != 0 ? "online" : "offline"
-        app.servo_text[] =
-            "PAIR NOT READY · ID 1 $first_state · ID 2 $second_state · check unique IDs and 6 V"
+        _set_if_changed!(
+            app.servo_text,
+            "PAIR NOT READY · ID 1 $first_state · ID 2 $second_state · check unique IDs and 6 V",
+        )
         return nothing
     end
     torque = app.servo_torque_enabled ? "ENABLED" : "TORQUE OFF"
     alignment = app.servo_aligned ? "ALIGNED" : "ALIGN REQUIRED"
-    app.servo_text[] = @sprintf(
-        "%s · %s · S1 %+.1f° · S2 %+.1f° · target %+.1f° · %.1f V · %.0f °C · status 0x%04X",
-        torque,
-        alignment,
-        app.servo_position_degrees,
-        app.servo2_position_degrees,
-        app.servo_offset_degrees,
-        app.servo_voltage_v,
-        app.servo_temperature_c,
-        app.servo_status,
+    _set_if_changed!(
+        app.servo_text,
+        @sprintf(
+            "%s · %s · S1 %+.1f° · S2 %+.1f° · target %+.1f° · %.1f V · %.0f °C · status 0x%04X",
+            torque,
+            alignment,
+            app.servo_position_degrees,
+            app.servo2_position_degrees,
+            app.servo_offset_degrees,
+            app.servo_voltage_v,
+            app.servo_temperature_c,
+            app.servo_status,
+        ),
     )
     return nothing
 end
@@ -1210,12 +1400,16 @@ end
 
 function _update_profile_text!(app::WhirlApp)
     profile = app.motor_profile
-    app.target_range_text[] =
-        "RPM target: 0 / $(Int(profile.target_min_rpm))–$(Int(profile.target_max_rpm))"
+    _set_if_changed!(
+        app.target_range_text,
+        "RPM target: 0 / $(Int(profile.target_min_rpm))–$(Int(profile.target_max_rpm))",
+    )
     pulse_step_us =
         profile.manual_step_throttle * (profile.esc_max_pulse_us - profile.esc_min_pulse_us)
-    app.manual_step_text[] =
-        "↑/↓: ±$(_format_throttle(profile.manual_step_throttle, profile)) (≈$(@sprintf("%.1f", pulse_step_us)) µs) · Space: STOP"
+    _set_if_changed!(
+        app.manual_step_text,
+        "↑/↓: ±$(_format_throttle(profile.manual_step_throttle, profile)) (≈$(@sprintf("%.1f", pulse_step_us)) µs) · Space: STOP",
+    )
     return nothing
 end
 
@@ -1667,6 +1861,12 @@ function _append_sample_locked!(
                 ',',
                 sample.yaw_degrees,
                 ',',
+                sample.adc0_voltage,
+                ',',
+                sample.wind_valid ? 1 : 0,
+                ',',
+                sample.wind_speed_mps,
+                ',',
                 sample.rpm,
                 ',',
                 sample.rpm_target,
@@ -1709,11 +1909,21 @@ function append_packet!(app::WhirlApp, header, values)
         throw(ArgumentError("expected $(length(WHIRL_SOURCES)) whirl sources, received $(size(values, 2))"))
     lock(app.capture_lock) do
         servo = _servo_capture_sample(app)
+        packet_elapsed_s =
+            size(values, 1) * Float64(header.decimation) / app.sample_rate
+        wind = update_wind_speed!(
+            app.wind_estimator,
+            @view(values[:, 3]),
+            packet_elapsed_s,
+        )
         for row in axes(values, 1)
             offset = UInt32(mod(UInt64(row - 1) * UInt64(header.decimation), UInt64(1) << 32))
             extended = _record_index!(app, header.first_index + offset)
             pitch = 360.0f0 * values[row, 1]
             yaw = 360.0f0 * values[row, 2]
+            adc0_voltage = values[row, 3]
+            wind_valid = wind.valid && isfinite(adc0_voltage) &&
+                WIND_SENSOR_MIN_VOLTAGE <= adc0_voltage <= WIND_SENSOR_MAX_VOLTAGE
             isnothing(app.pitch_zero_degrees) && (app.pitch_zero_degrees = pitch)
             isnothing(app.yaw_zero_degrees) && (app.yaw_zero_degrees = yaw)
             time_s = (extended - app.first_index) / app.sample_rate
@@ -1724,10 +1934,13 @@ function append_packet!(app::WhirlApp, header, values)
                     time_s,
                     _zero_relative_angle(pitch, app.pitch_zero_degrees),
                     _zero_relative_angle(yaw, app.yaw_zero_degrees),
-                    values[row, 3],
+                    adc0_voltage,
+                    wind_valid,
+                    wind.speed_mps,
                     values[row, 4],
                     values[row, 5],
                     values[row, 6],
+                    values[row, 7],
                 ),
                 servo,
             )
@@ -1752,6 +1965,7 @@ function append_demo_chunk!(app::WhirlApp)
             yaw = 120 + envelope * (2.2 * sinpi(4 * time_s + 0.55) + 0.35 * sinpi(8 * time_s))
             target = app.motor_mode == :speed && app.armed ? app.target_rpm : 0.0f0
             speed = target > 0 ? target + 120 * sinpi(1.7 * time_s) : 0.0
+            wind_speed = 5.0 + 0.18 * sinpi(0.32 * time_s)
             throttle = app.armed ? app.manual_throttle : 0.0f0
             if app.motor_mode == :speed && app.armed
                 throttle = clamp(target / 6_000, 0, 1)
@@ -1765,6 +1979,9 @@ function append_demo_chunk!(app::WhirlApp)
                     time_s,
                     _zero_relative_angle(Float32(pitch), app.pitch_zero_degrees),
                     _zero_relative_angle(Float32(yaw), app.yaw_zero_degrees),
+                    Float32(wind_speed / WIND_SENSOR_METRES_PER_SECOND_PER_VOLT),
+                    true,
+                    Float32(wind_speed),
                     Float32(speed),
                     Float32(target),
                     0.0f0,
@@ -2059,6 +2276,7 @@ end
 function clear_data!(app::WhirlApp)
     empty!(app.plot_buffer)
     app.latest_ctrl_saturated = 0.0f0
+    reset!(app.wind_estimator)
     if !app.running && isnothing(app.capture)
         app.pitch_zero_degrees = nothing
         app.yaw_zero_degrees = nothing
@@ -2080,7 +2298,13 @@ function clear_data!(app::WhirlApp)
     app.plot_orbit_points[] = Point2f[]
     app.plot_orbit_current[] = Point2f[]
     app.last_fft_update_s = -Inf
+    app.last_summary_update_s = -Inf
+    app.wind_text[] = "— m/s"
     app.rpm_text[] = "— RPM"
+    app.pitch_text[] = "— °"
+    app.yaw_text[] = "— °"
+    app.offset_text[] = "— °"
+    app.advance_ratio_text[] = "—"
     ylims!(app.angle_axis, -ANGLE_MARGIN_DEGREES, ANGLE_MARGIN_DEGREES)
     ylims!(app.rpm_axis, 0, 6_500)
     xlims!(
@@ -2243,19 +2467,23 @@ function _close_partial_capture!(app::WhirlApp)
 end
 
 function _capture_field_count(header::AbstractString)
-    header == CAPTURE_HEADER && return 14
+    header == CAPTURE_HEADER && return 17
+    header == DIAGNOSTIC_WIND_MOTOR_CAPTURE_HEADER && return 11
+    header == WIND_SERVO_CAPTURE_HEADER && return 15
+    header == WIND_MOTOR_CAPTURE_HEADER && return 9
+    header == SERVO_CAPTURE_HEADER && return 14
     header == MOTOR_CAPTURE_HEADER && return 8
     return nothing
 end
 
-function _capture_row_index(line::AbstractString, field_count::Integer = 14)
+function _capture_row_index(line::AbstractString, field_count::Integer = 17)
     fields = split(line, ','; keepempty = true)
     length(fields) == field_count || return nothing
     isnothing(tryparse(Float64, fields[1])) && return nothing
     sample_index = tryparse(UInt64, fields[2])
     isnothing(sample_index) && return nothing
     for index in 3:field_count
-        parser = field_count == 14 && index == 14 ? UInt32 : Float32
+        parser = field_count in (14, 15, 17) && index == field_count ? UInt32 : Float32
         isnothing(tryparse(parser, fields[index])) && return nothing
     end
     return sample_index
@@ -2387,25 +2615,110 @@ function save_csv!(app::WhirlApp)
     return result.saved.path
 end
 
-function update_plots!(app::WhirlApp)
-    capture_rows = lock(app.capture_lock) do
-        isnothing(app.capture) ? UInt64(0) : app.capture.row_count
+function _wind_speed_text(speed_mps, valid)
+    return valid ? @sprintf("%.2f m/s", speed_mps) : @sprintf("(HOLD) %.2f m/s", speed_mps)
+end
+
+"""Parse a positive, finite propeller diameter expressed in inches."""
+function parse_propeller_diameter(text)
+    value = tryparse(Float64, strip(String(text)))
+    isnothing(value) && throw(ArgumentError("enter a numeric propeller diameter in inches"))
+    isfinite(value) || throw(ArgumentError("propeller diameter must be finite"))
+    value > 0 || throw(ArgumentError("propeller diameter must be greater than zero"))
+    return value
+end
+
+"""Return the resultant small-angle offset from the pitch and yaw components."""
+total_offset_degrees(pitch_degrees::Real, yaw_degrees::Real) =
+    hypot(Float64(pitch_degrees), Float64(yaw_degrees))
+
+"""
+Calculate propeller advance ratio `J = V / (nD)`.
+
+Wind speed is in metres per second, rotor speed is in RPM, and diameter is in
+inches. `nothing` is returned while the rotor is stopped or for non-finite
+telemetry, because the ratio is then undefined.
+"""
+function calculate_advance_ratio(wind_speed_mps::Real, rpm::Real, diameter_inches::Real)
+    values = (wind_speed_mps, rpm, diameter_inches)
+    all(isfinite, values) || return nothing
+    rpm > 0 || return nothing
+    diameter_inches > 0 || return nothing
+    revolutions_per_second = Float64(rpm) / 60
+    diameter_metres = Float64(diameter_inches) * INCHES_TO_METRES
+    return Float64(wind_speed_mps) / (revolutions_per_second * diameter_metres)
+end
+
+function _update_live_readouts!(app::WhirlApp, latest::PlotSample)
+    _set_if_changed!(
+        app.wind_text,
+        _wind_speed_text(latest.wind_speed_mps, latest.wind_valid),
+    )
+    _set_if_changed!(app.rpm_text, @sprintf("%.0f RPM", latest.rpm))
+    _set_if_changed!(app.pitch_text, @sprintf("%+.2f°", latest.pitch_degrees))
+    _set_if_changed!(app.yaw_text, @sprintf("%+.2f°", latest.yaw_degrees))
+    _set_if_changed!(
+        app.offset_text,
+        @sprintf("%.2f°", total_offset_degrees(latest.pitch_degrees, latest.yaw_degrees)),
+    )
+    ratio = isnothing(app.propeller_diameter_inches) || !latest.wind_valid ? nothing :
+        calculate_advance_ratio(
+            latest.wind_speed_mps,
+            latest.rpm,
+            app.propeller_diameter_inches,
+        )
+    _set_if_changed!(
+        app.advance_ratio_text,
+        isnothing(ratio) ? "—" : @sprintf("%.3f", ratio),
+    )
+    return nothing
+end
+
+function set_propeller_diameter!(app::WhirlApp, text)
+    diameter = try
+        parse_propeller_diameter(text)
+    catch error
+        app.status_text[] = "Invalid propeller diameter"
+        app.info_text[] = sprint(showerror, error)
+        return nothing
     end
-    app.stats_text[] =
-        "Session $(app.total_samples) · file $capture_rows · device drops $(app.dropped) · UDP gaps $(app.lost_packets)"
+    app.propeller_diameter_inches = diameter
+    isempty(app.plot_buffer) || _update_live_readouts!(app, app.plot_buffer[end])
+    _restore_normal_status!(app)
+    app.info_text[] = @sprintf(
+        "Propeller diameter set to %.3g in · advance ratio uses J = V / (nD)",
+        diameter,
+    )
+    return diameter
+end
+
+function update_plots!(app::WhirlApp)
+    current_time = time()
+    update_summary = current_time - app.last_summary_update_s >= SUMMARY_REFRESH_SECONDS
+    if update_summary
+        capture_rows = lock(app.capture_lock) do
+            isnothing(app.capture) ? UInt64(0) : app.capture.row_count
+        end
+        _set_if_changed!(
+            app.stats_text,
+            "Session $(app.total_samples) · file $capture_rows · device drops $(app.dropped) · UDP gaps $(app.lost_packets)",
+        )
+        app.last_summary_update_s = current_time
+    end
     isempty(app.plot_buffer) && return nothing
     latest = app.plot_buffer[end]
     current_rpm = latest.rpm
-    app.rpm_text[] = @sprintf("%.0f RPM", current_rpm)
+    if update_summary
+        _update_live_readouts!(app, latest)
+    end
     rpm_extent = max(current_rpm, latest.rpm_target)
-    ylims!(app.rpm_axis, _rpm_plot_limits(rpm_extent)...)
+    _ylims_if_changed!(app.rpm_axis, _rpm_plot_limits(rpm_extent)...; atol = 25.0)
     cutoff = max(0.0, latest.time_s - app.window_seconds)
     first_visible = _plot_searchsortedfirst(app.plot_buffer, cutoff)
     visible_count = length(app.plot_buffer) - first_visible + 1
     stride = max(1, cld(visible_count, MAX_PLOT_POINTS))
     selection = collect(first_visible:stride:length(app.plot_buffer))
     selection[end] == length(app.plot_buffer) || push!(selection, length(app.plot_buffer))
-    plot_time = Vector{Float64}(undef, length(selection))
     plot_pitch_points = Vector{Point2f}(undef, length(selection))
     plot_yaw_points = Vector{Point2f}(undef, length(selection))
     plot_rpm_points = Vector{Point2f}(undef, length(selection))
@@ -2413,7 +2726,6 @@ function update_plots!(app::WhirlApp)
     plot_orbit_points = Vector{Point2f}(undef, length(selection))
     for (output_index, buffer_index) in enumerate(selection)
         sample = app.plot_buffer[buffer_index]
-        plot_time[output_index] = sample.time_s
         plot_pitch_points[output_index] = Point2f(sample.time_s, sample.pitch_degrees)
         plot_yaw_points[output_index] = Point2f(sample.time_s, sample.yaw_degrees)
         plot_rpm_points[output_index] = Point2f(sample.time_s, sample.rpm)
@@ -2423,7 +2735,6 @@ function update_plots!(app::WhirlApp)
     # A single point-vector observable keeps x/y lengths atomic for GLMakie's
     # asynchronous renderer and avoids the mismatch storm caused by separate
     # x and y observables.
-    app.plot_time[] = plot_time
     app.plot_pitch_points[] = plot_pitch_points
     app.plot_yaw_points[] = plot_yaw_points
     app.plot_rpm_points[] = plot_rpm_points
@@ -2442,18 +2753,18 @@ function update_plots!(app::WhirlApp)
     end
     angle_extent = absolute_maximum + ANGLE_MARGIN_DEGREES
     angle_lower, angle_upper = -Float64(angle_extent), Float64(angle_extent)
-    ylims!(app.angle_axis, angle_lower, angle_upper)
+    _ylims_if_changed!(app.angle_axis, angle_lower, angle_upper; atol = 0.5)
     orbit_extent = max(
         ORBIT_MINIMUM_EXTENT_DEGREES,
         (1 + ORBIT_MARGIN_FRACTION) * absolute_maximum,
     )
     orbit_lower, orbit_upper = -Float64(orbit_extent), Float64(orbit_extent)
-    xlims!(app.orbit_axis, orbit_lower, orbit_upper)
-    ylims!(app.orbit_axis, orbit_lower, orbit_upper)
+    _xlims_if_changed!(app.orbit_axis, orbit_lower, orbit_upper; atol = 0.1)
+    _ylims_if_changed!(app.orbit_axis, orbit_lower, orbit_upper; atol = 0.1)
     right = max(app.window_seconds, latest.time_s)
     left = max(0.0, right - app.window_seconds)
-    xlims!(app.angle_axis, left, right)
-    xlims!(app.rpm_axis, left, right)
+    _xlims_if_changed!(app.angle_axis, left, right; atol = PLOT_REFRESH_SECONDS / 2)
+    _xlims_if_changed!(app.rpm_axis, left, right; atol = PLOT_REFRESH_SECONDS / 2)
     update_fft!(app)
     return nothing
 end
@@ -2543,10 +2854,30 @@ function parse_options(arguments)
     return (; host, demo, decimation, window_seconds)
 end
 
+function plot_refresh_loop!(app::WhirlApp, figure)
+    period_ns = round(UInt64, PLOT_REFRESH_SECONDS * 1.0e9)
+    next_refresh_ns = time_ns()
+    while events(figure).window_open[]
+        update_plots!(app)
+        next_refresh_ns += period_ns
+        current_ns = time_ns()
+        if next_refresh_ns > current_ns
+            sleep((next_refresh_ns - current_ns) / 1.0e9)
+        else
+            # Drop a late frame instead of accumulating delay indefinitely.
+            next_refresh_ns = current_ns
+            yield()
+        end
+    end
+    return nothing
+end
+
 function main(arguments = ARGS)
     options = parse_options(arguments)
     isnothing(options) && return nothing
-    GLMakie.activate!()
+    # The plot loop publishes at 40 Hz, so the renderer must be allowed to
+    # consume frames faster than GLMakie's 30 FPS default.
+    GLMakie.activate!(; framerate = GUI_RENDER_FRAMERATE, render_on_demand = true)
     app = WhirlApp(options.host, options.demo, options.decimation, options.window_seconds)
     figure = build_figure!(app)
     partials = _partial_capture_paths(app.capture_directory)
@@ -2556,12 +2887,7 @@ function main(arguments = ARGS)
     # `window_open` is false until GLMakie creates the screen. Starting this
     # task before `display` can make it exit immediately, leaving live data in
     # memory without ever refreshing the plotted observables.
-    @async begin
-        while events(figure).window_open[]
-            update_plots!(app)
-            sleep(PLOT_REFRESH_SECONDS)
-        end
-    end
+    @async plot_refresh_loop!(app, figure)
     wait(screen)
     shutdown!(app)
     return nothing

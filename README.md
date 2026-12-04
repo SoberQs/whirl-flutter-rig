@@ -168,8 +168,8 @@ they must have distinct IDs 1 and 2 before normal operation.
    `ALIGNED` and both logical positions are near 0 degrees, then install the
    linkage without rotating either horn. The pictured mirrored installation
    is configured so servo 2 receives the opposite raw direction.
-3. Press **J** for a negative one-degree synchronous step or **K** for a
-   positive one-degree synchronous step. Key repeat is limited to 20 commands
+3. Press **J** for a negative 0.5-degree synchronous step or **K** for a
+   positive 0.5-degree synchronous step. Key repeat is limited to 20 commands
    per second.
 4. Enter one angle in **Fast target** and press Enter to command both servos at
    the maximum SMS/STS speed and acceleration values. This is an immediate
@@ -241,10 +241,27 @@ currently flashed firmware starts its missing-feedback timer at 15% throttle.
 That covers only the upper part of the loaded profile and none of the unloaded
 profile, so low-speed physical feedback-loss protection remains outstanding.
 
-The CSV format includes `rpm_target`, `esc_throttle`, `ctrl_saturated`, the
-five servo values described above, and `servo_state`. `src/plot.jl` remains
-compatible with older five-column and eight-column captures, returning zero
-for servo fields that were not present in those files.
+The CSV format records raw `adc0_voltage`, `wind_valid`, and filtered
+`wind_speed_mps`, with `wind_speed_mps` immediately before `rpm`, followed by
+`rpm_target`, `esc_throttle`, `ctrl_saturated`, the five servo values described
+above, and `servo_state`. Wind speed is derived from `adc0` using the sensor's
+0--5 V = 0--15 m/s calibration. `wind_valid` is zero when the row's raw voltage
+is outside 0--5 V or the packet estimate is being held as a physically
+implausible transient.
+
+For each received packet, the GUI takes the median of in-range samples. A
+change exceeding 5 m/s per second plus a 0.05 m/s noise allowance must persist
+for 0.30 s before the estimator follows it at the configured slew limit. An
+elapsed-time-normalised EWMA with a 0.10 s time constant then smooths accepted
+values. This rejects the observed 5 ms and 0.20 s downward dropouts without
+turning them into a sustained low bias. The live display prefixes the value
+with `(HOLD)` while its latest raw row or packet estimate is invalid.
+
+`src/plot.jl` remains compatible with older five-column, eight-column,
+14-column, and earlier wind captures, returning zero/false for diagnostic
+fields that were not present. Use `--plot wind` to plot the filtered wind-speed
+column, or `--plot adc0` to plot raw ADC0 differential voltage with rejected
+samples highlighted. For a direct comparison, use `--plot adc0,wind`.
 
 Run the GUI-side validation and CSV compatibility tests with:
 
